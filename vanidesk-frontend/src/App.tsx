@@ -1,109 +1,61 @@
-import { useState, useRef } from "react";
-
-interface TurnResponse {
-  sessionId: string;
-  detectedLanguageStyle: string;
-  isBargeIn: boolean;
-  backgroundNoiseLevel: "low" | "moderate" | "high";
-  needsRevalidation: boolean;
-  subIssues: string[];
-  matchedSopIds: string[];
-  spokenResponseHinglishOrEn: string;
-  proposedAction: {
-    actionId: string;
-    label: string;
-    requiresConfirmation: boolean;
-  } | null;
-  pendingCandidateAction: {
-    actionId: string;
-    label: string;
-    requiresConfirmation: boolean;
-  } | null;
-  auditLog: Array<{ timestamp: string; event: string; detail: unknown }>;
-}
+import React, { useEffect, useRef, useState } from "react";
 
 const API_BASE = "http://localhost:8080";
 
 export default function App() {
-  const [sessionId] = useState(() => `demo-${Math.floor(100 + Math.random() * 900)}`);
-  const [transcript, setTranscript] = useState(
-    "Ruko ruko, laptop slow nahi, bas Outlook sync nahi ho raha aur bahar bohot shor hai"
-  );
-  const [noiseLevel, setNoiseLevel] = useState<"low" | "moderate" | "high">("high");
-  const [midSentenceInterrupt, setMidSentenceInterrupt] = useState(true);
+  const [sessionId] = useState(() => `session-${Date.now()}`);
+  const [transcriptInput, setTranscriptInput] = useState("");
+  const [livePreview, setLivePreview] = useState("");
   const [isListening, setIsListening] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [loading, setLoading] = useState(false);
-
-  const [messages, setMessages] = useState<Array<{ role: "user" | "assistant"; text: string }>>([
-    {
-      role: "assistant",
-      text: "Namaste! Main VaniDesk hoon. Apni IT issue Hindi, English, ya Hinglish mein bataiye.",
-    },
-  ]);
-  const [latestTurn, setLatestTurn] = useState<TurnResponse | null>(null);
-  const [revalidatedIntent, setRevalidatedIntent] = useState(
-    "Only fix Outlook sync issue, do not check slow laptop"
-  );
-  const [confirmOutcome, setConfirmOutcome] = useState<any>(null);
-  const [auditLog, setAuditLog] = useState<Array<{ timestamp: string; event: string; detail: unknown }>>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [messages, setMessages] = useState<
+    Array<{ role: "user" | "assistant"; text: string }>
+  >([]);
 
   const recognitionRef = useRef<any>(null);
+  const latestTextRef = useRef("");
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
 
-  const speakText = (text: string) => {
-    if (!("speechSynthesis" in window)) return;
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, livePreview]);
+
+  const speakAndThenListen = (text: string, shouldAutoListen: boolean) => {
+    if (!("speechSynthesis" in window)) {
+      if (shouldAutoListen) startListening();
+      return;
+    }
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = "hi-IN";
     utterance.rate = 1.02;
+    utterance.onstart = () => setIsSpeaking(true);
+    utterance.onend = () => {
+      setIsSpeaking(false);
+      if (shouldAutoListen) {
+        setTimeout(() => startListening(), 350);
+      }
+    };
+    utterance.onerror = () => {
+      setIsSpeaking(false);
+      if (shouldAutoListen) startListening();
+    };
     window.speechSynthesis.speak(utterance);
   };
 
-  const toggleMic = () => {
-    const SpeechRecognition =
-      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-      alert("Web Speech API is not supported in this browser. Type or use the preset buttons.");
-      return;
-    }
+  const sendTurn = async (spokenText: string) => {
+    const cleanText = spokenText.trim();
+    if (!cleanText) return;
 
-    if (isListening) {
-      recognitionRef.current?.stop();
-      setIsListening(false);
-      return;
-    }
-
-    // Barge-in: cancel ongoing assistant TTS immediately when user starts speaking
-    window.speechSynthesis?.cancel();
-
-    const recognition = new SpeechRecognition();
-    recognition.lang = "en-IN";
-    recognition.interimResults = true;
-    recognition.continuous = false;
-
-    recognition.onstart = () => setIsListening(true);
-    recognition.onresult = (event: any) => {
-      const text = Array.from(event.results)
-        .map((r: any) => r[0].transcript)
-        .join("");
-      setTranscript(text);
-    };
-    recognition.onerror = () => setIsListening(false);
-    recognition.onend = () => setIsListening(false);
-
-    recognitionRef.current = recognition;
-    recognition.start();
-  };
-
-  const sendTurn = async (overrideText?: string, overrideInterrupt?: boolean, overrideNoise?: "low" | "moderate" | "high") => {
-    const textToSend = (overrideText ?? transcript).trim();
-    if (!textToSend) return;
-
-    const interruptFlag = overrideInterrupt ?? midSentenceInterrupt;
-    const noiseFlag = overrideNoise ?? noiseLevel;
-
+    setError(null);
     setLoading(true);
-    setConfirmOutcome(null);
-    setMessages((prev) => [...prev, { role: "user", text: textToSend }]);
+    setLivePreview("");
+    setTranscriptInput("");
+    latestTextRef.current = "";
+
+    setMessages((prev) => [...prev, { role: "user", text: cleanText }]);
 
     try {
       const res = await fetch(`${API_BASE}/api/session/turn`, {
@@ -111,261 +63,323 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sessionId,
-          transcript: textToSend,
-          clientNoiseHint: noiseFlag,
-          midSentenceInterrupt: interruptFlag,
+          transcript: cleanText,
+          clientNoiseHint: "moderate",
+          midSentenceInterrupt: cleanText.toLowerCase().includes("ruko"),
         }),
       });
-      const data: TurnResponse = await res.json();
-      if (!res.ok) throw new Error((data as any).error || "Turn failed");
 
-      setLatestTurn(data);
-      setAuditLog(data.auditLog || []);
-      setMessages((prev) => [...prev, { role: "assistant", text: data.spokenResponseHinglishOrEn }]);
-      if (data.subIssues?.length) {
-        setRevalidatedIntent(`Confirmed: ${data.subIssues.join(", ")}`);
-      }
-      speakText(data.spokenResponseHinglishOrEn);
-    } catch (err: any) {
-      setMessages((prev) => [
-        ...prev,
-        { role: "assistant", text: `Error: ${err.message}` },
-      ]);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleConfirm = async (approved: boolean) => {
-    setLoading(true);
-    try {
-      const actionId =
-        latestTurn?.pendingCandidateAction?.actionId ||
-        latestTurn?.proposedAction?.actionId ||
-        "CLEAR_OUTLOOK_CACHE";
-
-      const res = await fetch(`${API_BASE}/api/session/confirm`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sessionId,
-          approved,
-          actionId,
-          revalidatedIntent,
-        }),
-      });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Confirmation failed");
+      if (!res.ok) throw new Error(data.error || "Turn failed");
 
-      setConfirmOutcome(data);
-      setAuditLog(data.auditLog || []);
-      const reply = approved
-        ? `Done! ${data.executionResult?.stdout || "Remediation executed cleanly."}`
-        : `Escalated to ITSM (${data.ticketId}, Priority ${data.priority}).`;
-      setMessages((prev) => [...prev, { role: "assistant", text: reply }]);
-      speakText(reply);
+      const botText =
+        data.spokenResponseHinglishOrEn ||
+        (data.ticketId ? `Incident ${data.ticketId} raised.` : "Done.");
+
+      setMessages((prev) => [...prev, { role: "assistant", text: botText }]);
+      speakAndThenListen(botText, Boolean(data.autoListenNext));
     } catch (err: any) {
-      alert(err.message);
+      setError(err.message || "Connection error");
     } finally {
       setLoading(false);
     }
   };
+
+  const startListening = () => {
+    const SpeechRecognition =
+      (window as any).SpeechRecognition ||
+      (window as any).webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      setError("Please use Google Chrome for voice input.");
+      return;
+    }
+
+    try {
+      window.speechSynthesis?.cancel();
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {}
+      }
+
+      const recognition = new SpeechRecognition();
+      recognition.lang = "en-IN";
+      recognition.interimResults = true;
+      recognition.continuous = false;
+
+      latestTextRef.current = "";
+      setLivePreview("");
+
+      recognition.onstart = () => {
+        setIsListening(true);
+        setError(null);
+      };
+
+      recognition.onresult = (event: any) => {
+        let finalText = "";
+        let interimText = "";
+        for (let i = 0; i < event.results.length; i++) {
+          const piece = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            finalText += piece + " ";
+          } else {
+            interimText += piece + " ";
+          }
+        }
+        const combined = (finalText + interimText).trim();
+        latestTextRef.current = combined;
+        setLivePreview(combined);
+        setTranscriptInput(combined);
+      };
+
+      recognition.onerror = (event: any) => {
+        setIsListening(false);
+        if (event.error === "not-allowed") {
+          setError("Mic permission blocked! Chrome address bar se Microphone Allow karein.");
+        } else if (event.error !== "no-speech") {
+          setError(`Mic error: ${event.error}`);
+        }
+      };
+
+      recognition.onend = () => {
+        setIsListening(false);
+        const toSend = (latestTextRef.current || transcriptInput || "").trim();
+        setLivePreview("");
+        latestTextRef.current = "";
+        if (toSend) {
+          sendTurn(toSend);
+        }
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch (err: any) {
+      setIsListening(false);
+      setError(err.message || "Mic start failed");
+    }
+  };
+
+  const stopListening = () => {
+    try {
+      recognitionRef.current?.stop();
+    } catch {}
+    setIsListening(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.abort();
+      } catch {}
+      window.speechSynthesis?.cancel();
+    };
+  }, []);
 
   return (
-    <div className="app-shell">
-      <header className="app-header">
-        <div>
-          <h1 className="app-title">VaniDesk — Enterprise IT Voice Triage & Self-Healing</h1>
-          <span className="app-subtitle">Bilingual Hinglish Barge-In • Noise-Aware Re-Validation • Grounded SOP Execution</span>
-        </div>
-        <div className="session-badge">
-          Session: <strong>{sessionId}</strong>
-        </div>
-      </header>
+    <div
+      style={{
+        fontFamily: "system-ui, sans-serif",
+        background: "#0b1120",
+        color: "#f8fafc",
+        height: "100vh",
+        display: "flex",
+        justifyContent: "center",
+        padding: 16,
+        boxSizing: "border-box",
+      }}
+    >
+      <style>{`
+        @keyframes pulseDot {
+          0% { transform: scale(0.9); opacity: 1; }
+          50% { transform: scale(1.35); opacity: 0.45; }
+          100% { transform: scale(0.9); opacity: 1; }
+        }
+      `}</style>
 
-      <div className="workspace-grid">
-        {/* LEFT PANE: Voice & Hinglish Conversation */}
-        <section className="workspace-panel" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
-          <div>
-            <h2 style={{ fontSize: "16px", marginTop: 0, color: "#f8fafc" }}>1. Bilingual Voice & Barge-In Console</h2>
+      <div
+        style={{
+          width: "100%",
+          maxWidth: 720,
+          display: "flex",
+          flexDirection: "column",
+          background: "#111827",
+          border: isListening ? "1px solid #ef4444" : "1px solid #1f2937",
+          borderRadius: 14,
+          overflow: "hidden",
+        }}
+      >
+        {/* Minimal Header with Recording Animation */}
+        <div
+          style={{
+            padding: "14px 18px",
+            borderBottom: "1px solid #1f2937",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+          }}
+        >
+          <strong>VaniDesk</strong>
 
-            {/* Quick Demo Presets */}
-            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "12px" }}>
-              <button
-                onClick={() => {
-                  const t = "Mera laptop bohot slow chal raha hai subah se";
-                  setTranscript(t);
-                  setNoiseLevel("low");
-                  setMidSentenceInterrupt(false);
-                  sendTurn(t, false, "low");
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+            {isListening && (
+              <span
+                style={{
+                  width: 10,
+                  height: 10,
+                  borderRadius: "50%",
+                  background: "#ef4444",
+                  display: "inline-block",
+                  animation: "pulseDot 1s infinite",
                 }}
-                style={{ background: "#1e293b", color: "#cbd5e1", border: "1px solid #334155", padding: "6px 10px", borderRadius: "6px", cursor: "pointer", fontSize: "12px" }}
-              >
-                Turn 1: Initial Issue (Low Noise)
-              </button>
-              <button
-                onClick={() => {
-                  const t = "Ruko ruko, laptop slow nahi, bas Outlook sync nahi ho raha aur bahar bohot shor hai";
-                  setTranscript(t);
-                  setNoiseLevel("high");
-                  setMidSentenceInterrupt(true);
-                  sendTurn(t, true, "high");
-                }}
-                style={{ background: "#7c2d12", color: "#fed7aa", border: "1px solid #ea580c", padding: "6px 10px", borderRadius: "6px", cursor: "pointer", fontSize: "12px", fontWeight: 600 }}
-              >
-                Turn 2: Noisy Hinglish Barge-In ⚡
-              </button>
-            </div>
-
-            {/* Chat Feed */}
-            <div style={{ background: "#0f172a", borderRadius: "8px", padding: "12px", height: "280px", overflowY: "auto", marginBottom: "12px", border: "1px solid #1e293b" }}>
-              {messages.map((m, i) => (
-                <div key={i} style={{ marginBottom: "10px", textAlign: m.role === "user" ? "right" : "left" }}>
-                  <span
-                    style={{
-                      display: "inline-block",
-                      padding: "8px 12px",
-                      borderRadius: "8px",
-                      maxWidth: "85%",
-                      fontSize: "14px",
-                      background: m.role === "user" ? "#0284c7" : "#1e293b",
-                      color: "#f8fafc",
-                    }}
-                  >
-                    {m.text}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Controls */}
-          <div>
-            <div style={{ display: "flex", gap: "12px", alignItems: "center", marginBottom: "10px", fontSize: "13px" }}>
-              <label>
-                Ambient Noise:{" "}
-                <select
-                  value={noiseLevel}
-                  onChange={(e) => setNoiseLevel(e.target.value as any)}
-                  style={{ background: "#1e293b", color: "#f8fafc", border: "1px solid #334155", padding: "4px 8px", borderRadius: "4px" }}
-                >
-                  <option value="low">Low</option>
-                  <option value="moderate">Moderate</option>
-                  <option value="high">High (Cafeteria / Traffic)</option>
-                </select>
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={midSentenceInterrupt}
-                  onChange={(e) => setMidSentenceInterrupt(e.target.checked)}
-                />
-                Mid-Sentence Barge-In
-              </label>
-            </div>
-
-            <textarea
-              rows={2}
-              value={transcript}
-              onChange={(e) => setTranscript(e.target.value)}
-              placeholder="Speak or type in Hinglish / Hindi / English..."
-              style={{ width: "100%", boxSizing: "border-box", background: "#0f172a", color: "#f8fafc", border: "1px solid #334155", borderRadius: "6px", padding: "8px", fontSize: "14px", marginBottom: "10px" }}
-            />
-
-            <div style={{ display: "flex", gap: "10px" }}>
-              <button
-                onClick={toggleMic}
-                style={{ flex: 1, background: isListening ? "#dc2626" : "#334155", color: "#fff", border: "none", padding: "10px", borderRadius: "6px", cursor: "pointer", fontWeight: 600 }}
-              >
-                {isListening ? "⏹ Stop Mic (Barge-In)" : "🎙 Speak (en-IN / Hinglish)"}
-              </button>
-              <button
-                onClick={() => sendTurn()}
-                disabled={loading}
-                style={{ flex: 1, background: "#0284c7", color: "#fff", border: "none", padding: "10px", borderRadius: "6px", cursor: "pointer", fontWeight: 600 }}
-              >
-                {loading ? "Analyzing..." : "Send Turn →"}
-              </button>
-            </div>
-          </div>
-        </section>
-
-        {/* RIGHT PANE: SOP Grounding, Re-Validation Gate & Audit Log */}
-        <section className="workspace-panel" style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-          <h2 style={{ fontSize: "16px", margin: 0, color: "#f8fafc" }}>2. Orchestrator State, Safety Gate & Audit Trail</h2>
-
-          {/* Telemetry Badges */}
-          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-            <span style={{ background: "#1e293b", padding: "4px 10px", borderRadius: "999px", fontSize: "12px" }}>
-              Lang: <strong>{latestTurn?.detectedLanguageStyle || "—"}</strong>
-            </span>
-            <span style={{ background: latestTurn?.isBargeIn ? "#7c2d12" : "#1e293b", padding: "4px 10px", borderRadius: "999px", fontSize: "12px" }}>
-              Barge-In: <strong>{latestTurn ? String(latestTurn.isBargeIn) : "—"}</strong>
-            </span>
-            <span style={{ background: latestTurn?.backgroundNoiseLevel === "high" ? "#7f1d1d" : "#1e293b", padding: "4px 10px", borderRadius: "999px", fontSize: "12px" }}>
-              Noise: <strong>{latestTurn?.backgroundNoiseLevel || "—"}</strong>
-            </span>
-            <span style={{ background: "#064e3b", color: "#6ee7b7", padding: "4px 10px", borderRadius: "999px", fontSize: "12px" }}>
-              SOP: <strong>{latestTurn?.matchedSopIds?.join(", ") || "None"}</strong>
+              />
+            )}
+            <span style={{ color: isListening ? "#f87171" : "#94a3b8" }}>
+              {isListening
+                ? "Recording Voice..."
+                : isSpeaking
+                ? "🔊 Agent Speaking..."
+                : loading
+                ? "⏳ Processing..."
+                : "Online"}
             </span>
           </div>
+        </div>
 
-          {/* Safety Re-Validation Gate */}
-          <div style={{ background: "#0f172a", border: latestTurn?.needsRevalidation ? "1px solid #f59e0b" : "1px solid #1e293b", borderRadius: "8px", padding: "12px" }}>
-            <div style={{ fontSize: "13px", fontWeight: 600, color: latestTurn?.needsRevalidation ? "#fbbf24" : "#94a3b8", marginBottom: "8px" }}>
-              {latestTurn?.needsRevalidation
-                ? "⚠️ Re-Validation Gate Active (Execution Blocked Until Confirmed)"
-                : "Execution Confirmation Gate"}
-            </div>
-
-            <input
-              type="text"
-              value={revalidatedIntent}
-              onChange={(e) => setRevalidatedIntent(e.target.value)}
-              placeholder="Confirmed user intent..."
-              style={{ width: "100%", boxSizing: "border-box", background: "#1e293b", color: "#f8fafc", border: "1px solid #334155", borderRadius: "6px", padding: "8px", fontSize: "13px", marginBottom: "10px" }}
-            />
-
-            <div style={{ display: "flex", gap: "10px" }}>
-              <button
-                onClick={() => handleConfirm(true)}
-                disabled={loading}
-                style={{ flex: 1, background: "#059669", color: "#fff", border: "none", padding: "9px", borderRadius: "6px", cursor: "pointer", fontWeight: 600, fontSize: "13px" }}
-              >
-                ✅ Confirm & Run Self-Heal
-              </button>
-              <button
-                onClick={() => handleConfirm(false)}
-                disabled={loading}
-                style={{ flex: 1, background: "#b91c1c", color: "#fff", border: "none", padding: "9px", borderRadius: "6px", cursor: "pointer", fontWeight: 600, fontSize: "13px" }}
-              >
-                🎫 Reject & Escalate to ITSM
-              </button>
-            </div>
+        {error && (
+          <div
+            style={{
+              background: "#7f1d1d",
+              color: "#fecaca",
+              padding: "8px 14px",
+              fontSize: 13,
+            }}
+          >
+            {error}
           </div>
+        )}
 
-          {/* Outcome Banner */}
-          {confirmOutcome && (
-            <div style={{ background: confirmOutcome.status === "RESOLVED" ? "#064e3b" : "#450a0a", border: "1px solid #334155", borderRadius: "8px", padding: "10px", fontSize: "13px" }}>
-              <strong>Status: {confirmOutcome.status}</strong>
-              {confirmOutcome.executionResult && (
-                <div>Stdout: {confirmOutcome.executionResult.stdout} (Exit {confirmOutcome.executionResult.exitCode})</div>
-              )}
-              {confirmOutcome.ticketId && (
-                <div>ITSM Ticket Created: <strong>{confirmOutcome.ticketId}</strong> ({confirmOutcome.priority})</div>
-              )}
+        {/* Chat Messages */}
+        <div
+          style={{
+            flex: 1,
+            padding: 18,
+            overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+          }}
+        >
+          {messages.length === 0 && !isListening && (
+            <div style={{ color: "#64748b", textAlign: "center", marginTop: 60 }}>
+              🎙 Mic dabakar bolein—jo aap bolenge woh saath-saath yahan dikhega aur chat mein jayega.
             </div>
           )}
 
-          {/* Live Audit Log */}
-          <div style={{ flex: 1 }}>
-            <div style={{ fontSize: "13px", fontWeight: 600, marginBottom: "6px", color: "#94a3b8" }}>Live Immutable Audit Log</div>
-            <pre style={{ background: "#020617", color: "#38bdf8", padding: "10px", borderRadius: "8px", fontSize: "11px", height: "170px", overflowY: "auto", margin: 0, border: "1px solid #1e293b" }}>
-              {auditLog.length ? JSON.stringify(auditLog, null, 2) : "// Audit events will appear here..."}
-            </pre>
-          </div>
-        </section>
+          {messages.map((m, i) => (
+            <div
+              key={i}
+              style={{
+                alignSelf: m.role === "user" ? "flex-end" : "flex-start",
+                background: m.role === "user" ? "#2563eb" : "#1f2937",
+                color: "#f8fafc",
+                padding: "10px 14px",
+                borderRadius: 12,
+                maxWidth: "80%",
+                fontSize: 14,
+                lineHeight: 1.45,
+              }}
+            >
+              {m.text}
+            </div>
+          ))}
+
+          {/* Live Recording Bubble (Shows live what is being captured) */}
+          {isListening && (
+            <div
+              style={{
+                alignSelf: "flex-end",
+                background: "#1e3a8a",
+                border: "1px dashed #60a5fa",
+                color: "#e0f2fe",
+                padding: "10px 14px",
+                borderRadius: 12,
+                maxWidth: "80%",
+                fontSize: 14,
+              }}
+            >
+              <div style={{ fontSize: 11, color: "#93c5fd", marginBottom: 4 }}>
+                ● Live Recording:
+              </div>
+              {livePreview || "Sun raha hoon... boliye"}
+            </div>
+          )}
+
+          <div ref={chatEndRef} />
+        </div>
+
+        {/* Bottom Input + Voice Button */}
+        <div
+          style={{
+            padding: 12,
+            borderTop: "1px solid #1f2937",
+            display: "flex",
+            gap: 8,
+            alignItems: "center",
+          }}
+        >
+          <button
+            onClick={isListening ? stopListening : startListening}
+            disabled={loading || isSpeaking}
+            title="Voice Input"
+            style={{
+              padding: "10px 14px",
+              borderRadius: 10,
+              border: "none",
+              background: isListening ? "#dc2626" : "#2563eb",
+              color: "#fff",
+              cursor: "pointer",
+              fontWeight: 600,
+            }}
+          >
+            {isListening ? "⏹ Stop" : "🎙 Mic"}
+          </button>
+
+          <input
+            value={transcriptInput}
+            onChange={(e) => {
+              setTranscriptInput(e.target.value);
+              latestTextRef.current = e.target.value;
+            }}
+            onKeyDown={(e) => e.key === "Enter" && sendTurn(transcriptInput)}
+            placeholder="Bolte hue yahan live text aayega ya type karein..."
+            style={{
+              flex: 1,
+              padding: "10px 12px",
+              borderRadius: 10,
+              border: "1px solid #374151",
+              background: "#0f172a",
+              color: "#f8fafc",
+              outline: "none",
+            }}
+          />
+
+          <button
+            onClick={() => sendTurn(transcriptInput || livePreview)}
+            disabled={loading || (!transcriptInput.trim() && !livePreview.trim())}
+            style={{
+              padding: "10px 16px",
+              borderRadius: 10,
+              border: "none",
+              background: "#10b981",
+              color: "#052e16",
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            Send
+          </button>
+        </div>
       </div>
     </div>
   );
